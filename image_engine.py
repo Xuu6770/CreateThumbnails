@@ -39,7 +39,7 @@ class ImageEngine:
         "Liberation Sans",
     ]
 
-    REQUIRED_CHARS = "0123456789×:.,MBfpskbpsH"
+    REQUIRED_CHARS = "0123456789×:.,KMGBfpskbpsH"
 
     @classmethod
     def detect_font_family(cls):
@@ -89,10 +89,20 @@ class ImageEngine:
             return f"{h}:{m:02d}:{s:02d}"
         return f"{m}:{s:02d}"
 
+    @staticmethod
+    def format_file_size(size_mb):
+        """文件大小格式化：GB 保留 2 位小数，MB 保留 1 位小数，KB 不保留小数。"""
+        if size_mb >= 1024:
+            return f"{size_mb / 1024:.2f} GB"
+        if size_mb >= 1:
+            return f"{size_mb:.1f} MB"
+        size_kb = max(1, round(size_mb * 1024)) if size_mb > 0 else 0
+        return f"{size_kb} KB"
+
     def _build_header_chips(self, video_info, scale, font):
         """构建头部胶囊标签：只显示参数值，不显示字段名。"""
         items = [
-            f"{video_info['size_mb']:.2f} MB",
+            self.format_file_size(video_info['size_mb']),
             f"{video_info['width']} × {video_info['height']}",
             self.format_time(video_info['duration']),
             video_info['codec'].upper(),
@@ -209,6 +219,7 @@ class ImageEngine:
         show_header = settings.get('show_header', True)
         show_timestamp = settings.get('show_timestamp', True)
         output_format = settings.get('output_format', 'JPEG').upper()
+        jpeg_quality = max(1, min(100, int(settings.get('quality', 90))))
         font_family = settings.get('font_family') or self.detect_font_family()
 
         scale = target_width / 1920.0
@@ -307,7 +318,7 @@ class ImageEngine:
 
         writer = QImageWriter(final_path, fmt_bytes)
         if fmt_bytes == b'jpeg':
-            writer.setQuality(100)
+            writer.setQuality(jpeg_quality)
             writer.setOptimizedWrite(True)
         if not writer.write(canvas):
             raise RuntimeError(f"Failed to save image to {final_path}: {writer.errorString()}")

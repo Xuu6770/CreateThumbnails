@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSettings
+from PySide6.QtGui import QFont
 
 from i18n import TRANSLATIONS, detect_system_lang
 from video_engine import VideoEngine
@@ -213,12 +214,15 @@ class VeetgemApp(QMainWindow):
         self.btn_remove = None
         self.btn_clear = None
 
+        self.settings_title_label = None
         self.settings_group = None
         self.label_save_to = None
         self.line_output = None
         self.btn_browse = None
         self.label_format = None
         self.combo_format = None
+        self.label_quality = None
+        self.spin_quality = None
         self.check_header = None
         self.check_timestamp = None
         self.label_cols = None
@@ -234,11 +238,19 @@ class VeetgemApp(QMainWindow):
         self.progress_bar = None
         self.btn_generate = None
 
-        self.setMinimumSize(540, 560)
-        self.resize(580, 600)
+        self.setMinimumSize(600, 560)
+        self.resize(620, 600)
         self.init_ui()
         self.load_settings()
         self.retranslate_ui()
+
+    def _make_section_title_font(self):
+        font = QFont(self.font())
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() + 2)
+        elif font.pixelSize() > 0:
+            font.setPixelSize(font.pixelSize() + 2)
+        return font
 
     def init_ui(self):
         central = QWidget()
@@ -247,14 +259,17 @@ class VeetgemApp(QMainWindow):
         main_layout.setContentsMargins(14, 12, 14, 14)
         main_layout.setSpacing(10)
 
+        section_title_font = self._make_section_title_font()
+
         # 1. 文件列表区域（顶部左侧标题 + 右侧语言切换按钮）
         file_section = QVBoxLayout()
         file_section.setContentsMargins(0, 0, 0, 0)
-        file_section.setSpacing(3)
+        file_section.setSpacing(4)
 
         top_bar = QHBoxLayout()
         top_bar.setContentsMargins(0, 0, 0, 0)
         self.file_list_label = QLabel("")
+        self.file_list_label.setFont(section_title_font)
         top_bar.addWidget(self.file_list_label, 0, Qt.AlignmentFlag.AlignBottom)
         top_bar.addStretch()
         self.btn_lang = QPushButton("")
@@ -280,19 +295,26 @@ class VeetgemApp(QMainWindow):
         self.btn_remove.clicked.connect(self.remove_files)
         self.btn_clear = QPushButton("")
         self.btn_clear.clicked.connect(self.file_list.clear)
-        list_btns.addWidget(self.btn_add)
-        list_btns.addWidget(self.btn_remove)
-        list_btns.addWidget(self.btn_clear)
-        list_btns.addStretch()
+        for btn in (self.btn_add, self.btn_remove, self.btn_clear):
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            list_btns.addWidget(btn, 1)
         fl_layout.addLayout(list_btns)
 
         file_section.addWidget(self.file_list_group, 1)
         main_layout.addLayout(file_section, 1)
 
         # 2. 输出设置区域（无分割线，严格按 4 行网格排布）
-        self.settings_group = QGroupBox("")
+        settings_section = QVBoxLayout()
+        settings_section.setContentsMargins(0, 0, 0, 0)
+        settings_section.setSpacing(4)
+
+        self.settings_title_label = QLabel("")
+        self.settings_title_label.setFont(section_title_font)
+        settings_section.addWidget(self.settings_title_label)
+
+        self.settings_group = QGroupBox()
         grid = QGridLayout(self.settings_group)
-        grid.setContentsMargins(12, 14, 12, 12)
+        grid.setContentsMargins(12, 12, 12, 12)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
 
@@ -316,29 +338,42 @@ class VeetgemApp(QMainWindow):
         grid.addWidget(self.label_save_to, 0, 0)
         grid.addLayout(save_row, 0, 1, 1, 4)
 
-        # 第 2 行：保存格式: [ JPEG ▼ ]  [x] 显示文件信息  [x] 显示时间
+        # 第 2 行：保存格式: [ JPEG ▼ ]  质量: [ 90 ↕]%  [x] 显示文件信息  [x] 显示时间
         self.label_format = QLabel("")
         self.label_format.setAlignment(label_align)
         self.combo_format = QComboBox()
         self.combo_format.addItem("JPEG", "JPEG")
         self.combo_format.addItem("PNG", "PNG")
         self.combo_format.setFixedWidth(control_width)
+        self.combo_format.currentIndexChanged.connect(self._update_quality_enabled)
+
+        self.label_quality = QLabel("")
+        self.label_quality.setContentsMargins(6, 0, 0, 0)
+        self.spin_quality = QSpinBox()
+        self.spin_quality.setRange(1, 100)
+        self.spin_quality.setValue(90)
+        self.spin_quality.setSuffix("%")
+        self.spin_quality.setFixedWidth(74)
 
         self.check_header = QCheckBox("")
         self.check_header.setChecked(True)
         self.check_timestamp = QCheckBox("")
         self.check_timestamp.setChecked(True)
 
-        checks_row = QHBoxLayout()
-        checks_row.setContentsMargins(8, 0, 0, 0)
-        checks_row.setSpacing(16)
-        checks_row.addWidget(self.check_header)
-        checks_row.addWidget(self.check_timestamp)
-        checks_row.addStretch()
+        format_options_row = QHBoxLayout()
+        format_options_row.setContentsMargins(0, 0, 0, 0)
+        format_options_row.setSpacing(6)
+        format_options_row.addWidget(self.label_quality)
+        format_options_row.addWidget(self.spin_quality)
+        format_options_row.addSpacing(10)
+        format_options_row.addWidget(self.check_header)
+        format_options_row.addSpacing(8)
+        format_options_row.addWidget(self.check_timestamp)
+        format_options_row.addStretch()
 
         grid.addWidget(self.label_format, 1, 0)
         grid.addWidget(self.combo_format, 1, 1)
-        grid.addLayout(checks_row, 1, 2, 1, 3)
+        grid.addLayout(format_options_row, 1, 2, 1, 3)
 
         # 第 3 行：横向数量: [ 4 ↕]  纵向数量: [ 4 ↕]
         self.label_cols = QLabel("")
@@ -385,7 +420,8 @@ class VeetgemApp(QMainWindow):
 
         grid.setColumnStretch(4, 1)
 
-        main_layout.addWidget(self.settings_group)
+        settings_section.addWidget(self.settings_group)
+        main_layout.addLayout(settings_section)
 
         # 3. 底部状态、进度条与「生成」按钮
         bottom_layout = QVBoxLayout()
@@ -393,6 +429,7 @@ class VeetgemApp(QMainWindow):
         bottom_layout.setSpacing(6)
 
         self.status_label = QLabel("")
+        self.status_label.setFont(section_title_font)
         bottom_layout.addWidget(self.status_label)
 
         self.progress_bar = QProgressBar()
@@ -416,6 +453,7 @@ class VeetgemApp(QMainWindow):
         fmt = self.qsettings.value("output_format", "JPEG", type=str).upper()
         idx = self.combo_format.findData(fmt)
         self.combo_format.setCurrentIndex(idx if idx >= 0 else 0)
+        self.spin_quality.setValue(self.qsettings.value("jpeg_quality", 90, type=int))
 
         self.spin_cols.setValue(self.qsettings.value("cols", 4, type=int))
         self.spin_rows.setValue(self.qsettings.value("rows", 4, type=int))
@@ -423,11 +461,13 @@ class VeetgemApp(QMainWindow):
         self.spin_margin.setValue(self.qsettings.value("margin", 10, type=int))
         self.check_header.setChecked(self.qsettings.value("show_header", True, type=bool))
         self.check_timestamp.setChecked(self.qsettings.value("show_timestamp", True, type=bool))
+        self._update_quality_enabled()
 
     def save_settings(self):
         self.qsettings.setValue("lang", self.lang)
         self.qsettings.setValue("output_dir", self.line_output.text().strip())
         self.qsettings.setValue("output_format", self.combo_format.currentData())
+        self.qsettings.setValue("jpeg_quality", self.spin_quality.value())
         self.qsettings.setValue("cols", self.spin_cols.value())
         self.qsettings.setValue("rows", self.spin_rows.value())
         self.qsettings.setValue("width", self.spin_width.value())
@@ -435,6 +475,11 @@ class VeetgemApp(QMainWindow):
         self.qsettings.setValue("show_header", self.check_header.isChecked())
         self.qsettings.setValue("show_timestamp", self.check_timestamp.isChecked())
         self.qsettings.sync()
+
+    def _update_quality_enabled(self):
+        is_jpeg = self.combo_format.currentData() == "JPEG"
+        self.label_quality.setEnabled(is_jpeg)
+        self.spin_quality.setEnabled(is_jpeg)
 
     def retranslate_ui(self):
         t = TRANSLATIONS[self.lang]
@@ -445,11 +490,12 @@ class VeetgemApp(QMainWindow):
         self.btn_remove.setText(t['btn_remove'])
         self.btn_clear.setText(t['btn_clear'])
 
-        self.settings_group.setTitle(t['output_settings_group'])
+        self.settings_title_label.setText(t['output_settings_group'])
         self.label_save_to.setText(t['save_to'])
         self.line_output.setPlaceholderText(t['save_to_placeholder'])
         self.btn_browse.setText(t['browse'])
         self.label_format.setText(t['save_format'])
+        self.label_quality.setText(t['quality'])
         self.check_header.setText(t['show_header'])
         self.check_timestamp.setText(t['show_timestamp'])
         self.label_cols.setText(t['cols'])
@@ -533,6 +579,7 @@ class VeetgemApp(QMainWindow):
                 'show_timestamp': self.check_timestamp.isChecked(),
                 'output_dir': self.line_output.text().strip(),
                 'output_format': self.combo_format.currentData(),
+                'quality': self.spin_quality.value(),
                 'font_family': self.font_family,
                 'lang': self.lang,
             },
