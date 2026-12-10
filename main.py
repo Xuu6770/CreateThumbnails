@@ -1,21 +1,42 @@
 import sys
 import os
 import shutil
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                               QLabel, QPushButton, QFileDialog, QListWidget, QSpinBox,
-                               QCheckBox, QLineEdit, QProgressBar, QFormLayout,
-                               QGroupBox, QMessageBox, QAbstractItemView)
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QLabel,
+    QPushButton,
+    QFileDialog,
+    QListWidget,
+    QSpinBox,
+    QComboBox,
+    QCheckBox,
+    QLineEdit,
+    QProgressBar,
+    QGroupBox,
+    QMessageBox,
+    QAbstractItemView,
+    QSizePolicy,
+)
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSettings
 
 from i18n import TRANSLATIONS, detect_system_lang
 from video_engine import VideoEngine
 from image_engine import ImageEngine
 
 
+VALID_VIDEO_EXTS = ('.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v')
+
+
 class Worker(QThread):
     """协调视频引擎与图像引擎的异步线程"""
     progress = Signal(int, str)
     finished = Signal(str)
+    cancelled = Signal(int, int)
     error = Signal(str)
 
     def __init__(self, video_paths, settings):
@@ -26,45 +47,79 @@ class Worker(QThread):
         self.i_engine = ImageEngine()
 
     def run(self):
+        completed = 0
+        total_videos = len(self.video_paths)
+        lang = self.settings.get('lang', 'zh')
+        msg_extract = TRANSLATIONS[lang]['status_extracting']
+        msg_compose = TRANSLATIONS[lang]['status_compositing']
+
         try:
-            total_videos = len(self.video_paths)
             for idx, video_path in enumerate(self.video_paths):
+                if self.isInterruptionRequested():
+                    self.cancelled.emit(completed, total_videos)
+                    return
+
                 # 1. 获取视频信息
                 info = self.v_engine.get_video_info(video_path)
 
                 # 2. 计算截图点
-                rows, cols = self.settings.get('rows', 4), self.settings.get('cols', 4)
+                rows = self.settings.get('rows', 4)
+                cols = self.settings.get('cols', 4)
                 num_thumbs = rows * cols
                 start, end = info['duration'] * 0.05, info['duration'] * 0.95
-                timestamps = [start + i * (end - start) / (num_thumbs - 1) for i in
-                              range(num_thumbs)] if num_thumbs > 1 else [info['duration'] / 2]
+                timestamps = (
+                    [start + i * (end - start) / (num_thumbs - 1) for i in range(num_thumbs)]
+                    if num_thumbs > 1
+                    else [info['duration'] / 2]
+                )
 
-                # 3. 提取截图
+                # 3. 提取无损 PNG 截图
                 temp_dir = os.path.join(os.path.dirname(video_path), ".veetgem_tmp")
                 os.makedirs(temp_dir, exist_ok=True)
                 thumb_files = []
 
-                lang = self.settings.get('lang', 'zh')
-                msg_template = TRANSLATIONS[lang]['status_extracting']
+                try:
+                    for i, ts in enumerate(timestamps):
+                        if self.isInterruptionRequested():
+                            self.cancelled.emit(completed, total_videos)
+                            return
 
-                for i, ts in enumerate(timestamps):
-                    t_path = os.path.join(temp_dir, f"t_{i}.jpg")
-                    self.v_engine.extract_frame(video_path, ts, t_path)
-                    thumb_files.append((t_path, ts))
+                        t_path = os.path.join(temp_dir, f"t_{i}.png")
+                        self.v_engine.extract_frame(video_path, ts, t_path)
+                        thumb_files.append((t_path, ts))
 
-                    p = int((idx / total_videos) * 100 + ((i + 1) / (num_thumbs + 2) / total_videos) * 100)
-                    self.progress.emit(p, f"[{idx + 1}/{total_videos}] {msg_template.format(i + 1, num_thumbs)}")
+                        p = int(
+                            (idx / total_videos) * 100
+                            + ((i + 1) / (num_thumbs + 1) / total_videos) * 100
+                        )
+                        self.progress.emit(
+                            p,
+                            f"[{idx + 1}/{total_videos}] {msg_extract.format(i + 1, num_thumbs)}",
+                        )
 
-                # 4. 拼接预览图
-                # 传递 output_dir
-                actual_settings = self.settings.copy()
-                if not actual_settings.get('output_dir'):
-                    actual_settings['output_dir'] = os.path.dirname(video_path)
+                    if self.isInterruptionRequested():
+                        self.cancelled.emit(completed, total_videos)
+                        return
 
-                self.i_engine.create_grid_preview(info, thumb_files, actual_settings)
+                    # 4. 拼接预览图
+                    p_compose = int(
+                        (idx / total_videos) * 100
+                        + (num_thumbs / (num_thumbs + 1) / total_videos) * 100
+                    )
+                    self.progress.emit(p_compose, f"[{idx + 1}/{total_videos}] {msg_compose}")
 
-                # 清理临时目录
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                    actual_settings = self.settings.copy()
+                    if not actual_settings.get('output_dir'):
+                        actual_settings['output_dir'] = os.path.dirname(video_path)
+
+                    self.i_engine.create_grid_preview(info, thumb_files, actual_settings)
+                    completed += 1
+                    self.progress.emit(
+                        int(((idx + 1) / total_videos) * 100),
+                        f"[{idx + 1}/{total_videos}] {msg_compose}",
+                    )
+                finally:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
 
             self.finished.emit(str(total_videos))
         except Exception as e:
@@ -78,249 +133,470 @@ class DropListWidget(QListWidget):
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
 
+    def add_unique_paths(self, paths):
+        existing = {
+            os.path.normpath(self.item(i).text()) for i in range(self.count())
+        }
+        for path in paths:
+            norm = os.path.normpath(path)
+            if norm not in existing:
+                self.addItem(norm)
+                existing.add(norm)
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
-            event.accept()
+            event.acceptProposedAction()
         else:
-            event.ignore()
+            super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
         if event.mimeData().hasUrls():
-            event.accept()
+            event.acceptProposedAction()
         else:
-            event.ignore()
+            super().dragMoveEvent(event)
 
     def dropEvent(self, event):
+        if not event.mimeData().hasUrls():
+            super().dropEvent(event)
+            return
+
         files = [u.toLocalFile() for u in event.mimeData().urls()]
-        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v')
+        collected = []
         for f in files:
             if os.path.isdir(f):
-                for r, d, fnames in os.walk(f):
-                    for fn in fnames:
-                        if fn.lower().endswith(valid_exts): self.addItem(os.path.join(r, fn))
-            elif f.lower().endswith(valid_exts):
-                self.addItem(f)
+                for r, _, fnames in os.walk(f):
+                    for fn in sorted(fnames):
+                        if fn.lower().endswith(VALID_VIDEO_EXTS):
+                            collected.append(os.path.join(r, fn))
+            elif f.lower().endswith(VALID_VIDEO_EXTS):
+                collected.append(f)
+        if collected:
+            self.add_unique_paths(collected)
+        event.acceptProposedAction()
 
 
 class VeetgemApp(QMainWindow):
+    BTN_PRIMARY_STYLE = (
+        "QPushButton { background-color: #007AFF; color: white; font-weight: bold; "
+        "font-size: 15px; border-radius: 6px; border: none; }"
+        "QPushButton:hover { background-color: #0066D6; }"
+        "QPushButton:pressed { background-color: #0055B3; }"
+    )
+    BTN_STOP_STYLE = (
+        "QPushButton { background-color: #D9534F; color: white; font-weight: bold; "
+        "font-size: 15px; border-radius: 6px; border: none; }"
+        "QPushButton:hover { background-color: #C9302C; }"
+        "QPushButton:pressed { background-color: #AC2925; }"
+    )
+    BTN_DISABLED_STYLE = (
+        "QPushButton { background-color: #A0A0A0; color: white; font-weight: bold; "
+        "font-size: 15px; border-radius: 6px; border: none; }"
+    )
+
     def __init__(self):
         super().__init__()
-        self.lang = detect_system_lang()
+        self.qsettings = QSettings("Veetgem", "Veetgem")
+        saved_lang = self.qsettings.value("lang", "", type=str)
+        self.lang = saved_lang if saved_lang in TRANSLATIONS else detect_system_lang()
+        self.font_family = ImageEngine.detect_font_family()
 
-        # 声明组件
+        self.is_running = False
+        self.is_stopping = False
+        self.worker = None
+
+        # UI 组件引用
+        self.file_list_group = None
         self.file_list_label = None
+        self.btn_lang = None
         self.file_list = None
         self.btn_add = None
         self.btn_remove = None
         self.btn_clear = None
+
         self.settings_group = None
-        self.btn_lang = None
-        self.btn_start = None
-        self.label_rows = None
-        self.spin_rows = None
-        self.label_cols = None
-        self.spin_cols = None
-        self.label_width = None
-        self.spin_width = None
-        self.check_header = None
-        self.check_timestamp = None
-        self.label_margin = None
-        self.spin_margin = None
-        self.label_output = None
+        self.label_save_to = None
         self.line_output = None
         self.btn_browse = None
-        self.label_filename = None
-        self.line_filename = None
-        self.progress_bar = None
-        self.status_label = None
-        self.worker = None
+        self.label_format = None
+        self.combo_format = None
+        self.check_header = None
+        self.check_timestamp = None
+        self.label_cols = None
+        self.spin_cols = None
+        self.label_rows = None
+        self.spin_rows = None
+        self.label_width = None
+        self.spin_width = None
+        self.label_margin = None
+        self.spin_margin = None
 
-        self.setMinimumSize(850, 600)
+        self.status_label = None
+        self.progress_bar = None
+        self.btn_generate = None
+
+        self.setMinimumSize(540, 560)
+        self.resize(580, 600)
         self.init_ui()
+        self.load_settings()
         self.retranslate_ui()
 
     def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QHBoxLayout(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(14, 12, 14, 14)
+        main_layout.setSpacing(10)
 
-        # Left
-        left = QVBoxLayout()
+        # 1. 文件列表区域（顶部左侧标题 + 右侧语言切换按钮）
+        file_section = QVBoxLayout()
+        file_section.setContentsMargins(0, 0, 0, 0)
+        file_section.setSpacing(3)
+
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
         self.file_list_label = QLabel("")
-        left.addWidget(self.file_list_label)
+        top_bar.addWidget(self.file_list_label, 0, Qt.AlignmentFlag.AlignBottom)
+        top_bar.addStretch()
+        self.btn_lang = QPushButton("")
+        self.btn_lang.setFixedWidth(76)
+        self.btn_lang.clicked.connect(self.toggle_lang)
+        top_bar.addWidget(self.btn_lang)
+        file_section.addLayout(top_bar)
+
+        self.file_list_group = QGroupBox()
+        fl_layout = QVBoxLayout(self.file_list_group)
+        fl_layout.setContentsMargins(10, 10, 10, 10)
+        fl_layout.setSpacing(8)
+
         self.file_list = DropListWidget()
-        left.addWidget(self.file_list)
-        btns = QHBoxLayout()
+        self.file_list.setMinimumHeight(150)
+        fl_layout.addWidget(self.file_list, 1)
+
+        list_btns = QHBoxLayout()
+        list_btns.setSpacing(8)
         self.btn_add = QPushButton("")
         self.btn_add.clicked.connect(self.add_files)
         self.btn_remove = QPushButton("")
         self.btn_remove.clicked.connect(self.remove_files)
         self.btn_clear = QPushButton("")
         self.btn_clear.clicked.connect(self.file_list.clear)
-        btns.addWidget(self.btn_add)
-        btns.addWidget(self.btn_remove)
-        btns.addWidget(self.btn_clear)
-        left.addLayout(btns)
-        main_layout.addLayout(left, 2)
+        list_btns.addWidget(self.btn_add)
+        list_btns.addWidget(self.btn_remove)
+        list_btns.addWidget(self.btn_clear)
+        list_btns.addStretch()
+        fl_layout.addLayout(list_btns)
 
-        # Right
-        right = QVBoxLayout()
-        l_btn_lyt = QHBoxLayout()
-        l_btn_lyt.addStretch()
-        self.btn_lang = QPushButton("")
-        self.btn_lang.setFixedWidth(80)
-        self.btn_lang.clicked.connect(self.toggle_lang)
-        l_btn_lyt.addWidget(self.btn_lang)
-        right.addLayout(l_btn_lyt)
+        file_section.addWidget(self.file_list_group, 1)
+        main_layout.addLayout(file_section, 1)
 
+        # 2. 输出设置区域（无分割线，严格按 4 行网格排布）
         self.settings_group = QGroupBox("")
-        form = QFormLayout()
-        self.spin_rows = QSpinBox()
-        self.spin_rows.setRange(1, 20)
-        self.spin_rows.setValue(4)
-        self.spin_cols = QSpinBox()
-        self.spin_cols.setRange(1, 20)
-        self.spin_cols.setValue(4)
-        self.label_rows = QLabel("")
-        self.label_cols = QLabel("")
-        form.addRow(self.label_rows, self.spin_rows)
-        form.addRow(self.label_cols, self.spin_cols)
-        self.spin_width = QSpinBox()
-        self.spin_width.setRange(720, 7680)
-        self.spin_width.setSingleStep(120)
-        self.spin_width.setValue(1920)
-        self.label_width = QLabel("")
-        form.addRow(self.label_width, self.spin_width)
+        grid = QGridLayout(self.settings_group)
+        grid.setContentsMargins(12, 14, 12, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+
+        label_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        control_width = 104
+
+        # 第 1 行：保存到: [ ... ] [...]
+        self.label_save_to = QLabel("")
+        self.label_save_to.setAlignment(label_align)
+        self.line_output = QLineEdit()
+        self.btn_browse = QPushButton("...")
+        self.btn_browse.setFixedWidth(36)
+        self.btn_browse.clicked.connect(self.browse_out)
+
+        save_row = QHBoxLayout()
+        save_row.setContentsMargins(0, 0, 0, 0)
+        save_row.setSpacing(6)
+        save_row.addWidget(self.line_output, 1)
+        save_row.addWidget(self.btn_browse)
+
+        grid.addWidget(self.label_save_to, 0, 0)
+        grid.addLayout(save_row, 0, 1, 1, 4)
+
+        # 第 2 行：保存格式: [ JPEG ▼ ]  [x] 显示文件信息  [x] 显示时间
+        self.label_format = QLabel("")
+        self.label_format.setAlignment(label_align)
+        self.combo_format = QComboBox()
+        self.combo_format.addItem("JPEG", "JPEG")
+        self.combo_format.addItem("PNG", "PNG")
+        self.combo_format.setFixedWidth(control_width)
+
         self.check_header = QCheckBox("")
         self.check_header.setChecked(True)
         self.check_timestamp = QCheckBox("")
         self.check_timestamp.setChecked(True)
-        form.addRow(self.check_header)
-        form.addRow(self.check_timestamp)
+
+        checks_row = QHBoxLayout()
+        checks_row.setContentsMargins(8, 0, 0, 0)
+        checks_row.setSpacing(16)
+        checks_row.addWidget(self.check_header)
+        checks_row.addWidget(self.check_timestamp)
+        checks_row.addStretch()
+
+        grid.addWidget(self.label_format, 1, 0)
+        grid.addWidget(self.combo_format, 1, 1)
+        grid.addLayout(checks_row, 1, 2, 1, 3)
+
+        # 第 3 行：横向数量: [ 4 ↕]  纵向数量: [ 4 ↕]
+        self.label_cols = QLabel("")
+        self.label_cols.setAlignment(label_align)
+        self.spin_cols = QSpinBox()
+        self.spin_cols.setRange(1, 20)
+        self.spin_cols.setValue(4)
+        self.spin_cols.setFixedWidth(control_width)
+
+        self.label_rows = QLabel("")
+        self.label_rows.setAlignment(label_align)
+        self.label_rows.setContentsMargins(14, 0, 0, 0)
+        self.spin_rows = QSpinBox()
+        self.spin_rows.setRange(1, 20)
+        self.spin_rows.setValue(4)
+        self.spin_rows.setFixedWidth(control_width)
+
+        grid.addWidget(self.label_cols, 2, 0)
+        grid.addWidget(self.spin_cols, 2, 1)
+        grid.addWidget(self.label_rows, 2, 2)
+        grid.addWidget(self.spin_rows, 2, 3)
+
+        # 第 4 行：横向尺寸: [ 1920 ↕]  边距: [ 10 ↕]
+        self.label_width = QLabel("")
+        self.label_width.setAlignment(label_align)
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(720, 7680)
+        self.spin_width.setSingleStep(120)
+        self.spin_width.setValue(1920)
+        self.spin_width.setFixedWidth(control_width)
+
+        self.label_margin = QLabel("")
+        self.label_margin.setAlignment(label_align)
+        self.label_margin.setContentsMargins(14, 0, 0, 0)
         self.spin_margin = QSpinBox()
         self.spin_margin.setRange(0, 100)
         self.spin_margin.setValue(10)
-        self.label_margin = QLabel("")
-        form.addRow(self.label_margin, self.spin_margin)
-        self.label_output = QLabel("")
-        self.line_output = QLineEdit()
-        self.btn_browse = QPushButton("")
-        self.btn_browse.clicked.connect(self.browse_out)
-        ol = QHBoxLayout()
-        ol.addWidget(self.line_output)
-        ol.addWidget(self.btn_browse)
-        form.addRow(self.label_output, ol)
-        self.label_filename = QLabel("")
-        self.line_filename = QLineEdit()
-        form.addRow(self.label_filename, self.line_filename)
-        self.settings_group.setLayout(form)
-        right.addWidget(self.settings_group)
-        right.addStretch()
-        self.progress_bar = QProgressBar()
-        right.addWidget(self.progress_bar)
+        self.spin_margin.setFixedWidth(control_width)
+
+        grid.addWidget(self.label_width, 3, 0)
+        grid.addWidget(self.spin_width, 3, 1)
+        grid.addWidget(self.label_margin, 3, 2)
+        grid.addWidget(self.spin_margin, 3, 3)
+
+        grid.setColumnStretch(4, 1)
+
+        main_layout.addWidget(self.settings_group)
+
+        # 3. 底部状态、进度条与「生成」按钮
+        bottom_layout = QVBoxLayout()
+        bottom_layout.setContentsMargins(0, 2, 0, 0)
+        bottom_layout.setSpacing(6)
+
         self.status_label = QLabel("")
-        right.addWidget(self.status_label)
-        self.btn_start = QPushButton("")
-        self.btn_start.setFixedHeight(50)
-        self.btn_start.setStyleSheet(
-            "background-color: #007AFF; color: white; font-weight: bold; font-size: 16px; border-radius: 8px;")
-        self.btn_start.clicked.connect(self.start)
-        right.addWidget(self.btn_start)
-        main_layout.addLayout(right, 1)
+        bottom_layout.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        bottom_layout.addWidget(self.progress_bar)
+
+        self.btn_generate = QPushButton("")
+        self.btn_generate.setFixedHeight(42)
+        self.btn_generate.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_generate.setStyleSheet(self.BTN_PRIMARY_STYLE)
+        self.btn_generate.clicked.connect(self.on_generate_clicked)
+        bottom_layout.addWidget(self.btn_generate)
+
+        main_layout.addLayout(bottom_layout)
+
+    def load_settings(self):
+        self.line_output.setText(self.qsettings.value("output_dir", "", type=str))
+
+        fmt = self.qsettings.value("output_format", "JPEG", type=str).upper()
+        idx = self.combo_format.findData(fmt)
+        self.combo_format.setCurrentIndex(idx if idx >= 0 else 0)
+
+        self.spin_cols.setValue(self.qsettings.value("cols", 4, type=int))
+        self.spin_rows.setValue(self.qsettings.value("rows", 4, type=int))
+        self.spin_width.setValue(self.qsettings.value("width", 1920, type=int))
+        self.spin_margin.setValue(self.qsettings.value("margin", 10, type=int))
+        self.check_header.setChecked(self.qsettings.value("show_header", True, type=bool))
+        self.check_timestamp.setChecked(self.qsettings.value("show_timestamp", True, type=bool))
+
+    def save_settings(self):
+        self.qsettings.setValue("lang", self.lang)
+        self.qsettings.setValue("output_dir", self.line_output.text().strip())
+        self.qsettings.setValue("output_format", self.combo_format.currentData())
+        self.qsettings.setValue("cols", self.spin_cols.value())
+        self.qsettings.setValue("rows", self.spin_rows.value())
+        self.qsettings.setValue("width", self.spin_width.value())
+        self.qsettings.setValue("margin", self.spin_margin.value())
+        self.qsettings.setValue("show_header", self.check_header.isChecked())
+        self.qsettings.setValue("show_timestamp", self.check_timestamp.isChecked())
+        self.qsettings.sync()
 
     def retranslate_ui(self):
         t = TRANSLATIONS[self.lang]
         self.setWindowTitle(t['window_title'])
-        self.file_list_label.setText(t['file_list_label'])
+        self.file_list_label.setText(t['file_list_group'])
+        self.file_list.setToolTip(t['file_list_tooltip'])
         self.btn_add.setText(t['btn_add'])
         self.btn_remove.setText(t['btn_remove'])
         self.btn_clear.setText(t['btn_clear'])
-        self.settings_group.setTitle(t['settings_group'])
-        self.label_rows.setText(t['rows'])
-        self.label_cols.setText(t['cols'])
-        self.label_width.setText(t['width'])
+
+        self.settings_group.setTitle(t['output_settings_group'])
+        self.label_save_to.setText(t['save_to'])
+        self.line_output.setPlaceholderText(t['save_to_placeholder'])
+        self.btn_browse.setText(t['browse'])
+        self.label_format.setText(t['save_format'])
         self.check_header.setText(t['show_header'])
         self.check_timestamp.setText(t['show_timestamp'])
+        self.label_cols.setText(t['cols'])
+        self.label_rows.setText(t['rows'])
+        self.label_width.setText(t['width'])
         self.label_margin.setText(t['margin'])
-        self.label_output.setText(t['output_path'])
-        self.btn_browse.setText(t['browse'])
-        self.label_filename.setText(t['custom_name'])
-        self.line_output.setPlaceholderText(t['output_placeholder'])
-        self.line_filename.setPlaceholderText(t['filename_placeholder'])
-        self.btn_start.setText(t['btn_start'] if self.btn_start.isEnabled() else t['processing'])
-        self.status_label.setText(t['status_ready'])
+
         self.btn_lang.setText(t['lang_btn'])
+        self._update_action_button_state()
+        if not self.is_running:
+            self.status_label.setText(t['status_ready'])
+
+    def _update_action_button_state(self):
+        t = TRANSLATIONS[self.lang]
+        if self.is_stopping:
+            self.btn_generate.setEnabled(False)
+            self.btn_generate.setText(t['stopping'])
+            self.btn_generate.setStyleSheet(self.BTN_DISABLED_STYLE)
+        elif self.is_running:
+            self.btn_generate.setEnabled(True)
+            self.btn_generate.setText(t['btn_stop'])
+            self.btn_generate.setStyleSheet(self.BTN_STOP_STYLE)
+        else:
+            self.btn_generate.setEnabled(True)
+            self.btn_generate.setText(t['btn_generate'])
+            self.btn_generate.setStyleSheet(self.BTN_PRIMARY_STYLE)
 
     def toggle_lang(self):
         self.lang = 'en' if self.lang == 'zh' else 'zh'
+        self.save_settings()
         self.retranslate_ui()
 
     def add_files(self):
         t = TRANSLATIONS[self.lang]
-        fs, _ = QFileDialog.getOpenFileNames(self, t['btn_add'], "",
-                                             "Videos (*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.webm *.m4v)")
-        if fs: self.file_list.addItems(fs)
+        ext_filter = " ".join(f"*{e}" for e in VALID_VIDEO_EXTS)
+        fs, _ = QFileDialog.getOpenFileNames(
+            self, t['btn_add'], "", f"Videos ({ext_filter})"
+        )
+        if fs:
+            self.file_list.add_unique_paths(fs)
 
     def remove_files(self):
-        for i in self.file_list.selectedItems(): self.file_list.takeItem(self.file_list.row(i))
+        for item in self.file_list.selectedItems():
+            self.file_list.takeItem(self.file_list.row(item))
 
     def browse_out(self):
-        d = QFileDialog.getExistingDirectory(self, TRANSLATIONS[self.lang]['output_path'])
-        if d: self.line_output.setText(d)
+        t = TRANSLATIONS[self.lang]
+        current = self.line_output.text().strip()
+        d = QFileDialog.getExistingDirectory(self, t['save_to_dialog_title'], current)
+        if d:
+            self.line_output.setText(d)
+
+    def on_generate_clicked(self):
+        if self.is_running:
+            self.stop_task()
+        else:
+            self.start()
 
     def start(self):
         v_paths = [self.file_list.item(i).text() for i in range(self.file_list.count())]
         if not v_paths:
-            QMessageBox.warning(self, TRANSLATIONS[self.lang]['msg_error_title'],
-                                TRANSLATIONS[self.lang]['msg_no_files'])
+            QMessageBox.warning(
+                self,
+                TRANSLATIONS[self.lang]['msg_error_title'],
+                TRANSLATIONS[self.lang]['msg_no_files'],
+            )
             return
-        self.set_ui_enabled(False)
-        self.worker = Worker(v_paths, {
-            'rows': self.spin_rows.value(), 'cols': self.spin_cols.value(), 'width': self.spin_width.value(),
-            'show_header': self.check_header.isChecked(), 'show_timestamp': self.check_timestamp.isChecked(),
-            'margin': self.spin_margin.value(), 'output_dir': self.line_output.text().strip(),
-            'custom_name': self.line_filename.text().strip(), 'lang': self.lang
-        })
+
+        self.save_settings()
+        self.progress_bar.setValue(0)
+        self.set_running_state(True)
+
+        self.worker = Worker(
+            v_paths,
+            {
+                'cols': self.spin_cols.value(),
+                'rows': self.spin_rows.value(),
+                'width': self.spin_width.value(),
+                'margin': self.spin_margin.value(),
+                'show_header': self.check_header.isChecked(),
+                'show_timestamp': self.check_timestamp.isChecked(),
+                'output_dir': self.line_output.text().strip(),
+                'output_format': self.combo_format.currentData(),
+                'font_family': self.font_family,
+                'lang': self.lang,
+            },
+        )
         self.worker.progress.connect(self.update_p)
         self.worker.finished.connect(self.done)
+        self.worker.cancelled.connect(self.on_cancelled)
         self.worker.error.connect(self.err)
         self.worker.start()
 
-    def set_ui_enabled(self, e):
-        t = TRANSLATIONS[self.lang]
-        self.btn_start.setEnabled(e)
-        self.file_list.setEnabled(e)
-        self.btn_add.setEnabled(e)
-        self.btn_remove.setEnabled(e)
-        self.btn_clear.setEnabled(e)
-        self.btn_lang.setEnabled(e)
-        if e:
-            self.btn_start.setText(t['btn_start'])
-            self.btn_start.setStyleSheet(
-                "background-color: #007AFF; color: white; font-weight: bold; font-size: 16px; border-radius: 8px;")
-        else:
-            self.btn_start.setText(t['processing'])
-            self.btn_start.setStyleSheet(
-                "background-color: #A0A0A0; color: white; font-weight: bold; font-size: 16px; border-radius: 8px;")
+    def stop_task(self):
+        if self.worker and self.worker.isRunning():
+            self.is_stopping = True
+            self._update_action_button_state()
+            self.status_label.setText(TRANSLATIONS[self.lang]['stopping'])
+            self.worker.requestInterruption()
+
+    def set_running_state(self, running):
+        self.is_running = running
+        self.is_stopping = False
+        controls_enabled = not running
+        self.file_list.setEnabled(controls_enabled)
+        self.btn_add.setEnabled(controls_enabled)
+        self.btn_remove.setEnabled(controls_enabled)
+        self.btn_clear.setEnabled(controls_enabled)
+        self.btn_lang.setEnabled(controls_enabled)
+        self.settings_group.setEnabled(controls_enabled)
+        self._update_action_button_state()
 
     @Slot(int, str)
     def update_p(self, v, m):
-        self.progress_bar.setValue(v); self.status_label.setText(m)
+        self.progress_bar.setValue(v)
+        self.status_label.setText(m)
 
     @Slot(str)
     def done(self, c):
         t = TRANSLATIONS[self.lang]
-        self.set_ui_enabled(True)
+        self.set_running_state(False)
         self.progress_bar.setValue(100)
         self.status_label.setText(t['status_done'])
         QMessageBox.information(self, t['status_done'], t['msg_success'].format(c))
 
+    @Slot(int, int)
+    def on_cancelled(self, completed, total):
+        t = TRANSLATIONS[self.lang]
+        self.set_running_state(False)
+        self.status_label.setText(t['status_cancelled'])
+        QMessageBox.information(
+            self, t['status_cancelled'], t['msg_cancelled'].format(completed, total)
+        )
+
     @Slot(str)
     def err(self, e):
         t = TRANSLATIONS[self.lang]
-        self.set_ui_enabled(True)
+        self.set_running_state(False)
         self.status_label.setText(t['status_error'])
         QMessageBox.critical(self, t['msg_error_title'], t['msg_error_content'].format(e))
+
+    def closeEvent(self, event):
+        self.save_settings()
+        if self.worker and self.worker.isRunning():
+            self.worker.requestInterruption()
+            self.worker.wait(3000)
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":

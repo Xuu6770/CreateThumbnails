@@ -59,15 +59,17 @@ class VideoEngine:
 
     @staticmethod
     def extract_frame(video_path, timestamp, output_path):
-        """使用 FFmpeg 提取单帧，启用 Apple Silicon 硬件加速"""
+        """使用 FFmpeg 提取单帧为无损 PNG，优先启用 Apple Silicon 硬件加速"""
         ffmpeg_path = VideoEngine.get_bin_path('ffmpeg')
-        cmd = [
-            ffmpeg_path, '-y',
-            '-hwaccel', 'videotoolbox',
+        base_args = [
             '-ss', str(timestamp),
             '-i', video_path,
             '-frames:v', '1',
-            '-q:v', '2',
-            output_path
+            '-compression_level', '1',
+            output_path,
         ]
-        subprocess.run(cmd, capture_output=True)
+        hw_cmd = [ffmpeg_path, '-y', '-hwaccel', 'videotoolbox', *base_args]
+        result = subprocess.run(hw_cmd, capture_output=True)
+        if result.returncode != 0 or not os.path.exists(output_path):
+            sw_cmd = [ffmpeg_path, '-y', *base_args]
+            subprocess.run(sw_cmd, capture_output=True)
