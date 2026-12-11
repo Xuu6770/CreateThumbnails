@@ -1,6 +1,9 @@
-import sys
 import os
-import shutil
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -26,19 +29,24 @@ from PySide6.QtCore import Qt, QThread, Signal, Slot, QSettings
 from PySide6.QtGui import QFont
 
 from i18n import TRANSLATIONS, detect_system_lang
-from video_engine import VideoEngine
+from video_engine import ProcessTracker, VideoEngine
 from image_engine import ImageEngine
 
 
-VALID_VIDEO_EXTS = ('.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v')
+VALID_VIDEO_EXTS = (
+    '.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v',
+    '.ts', '.m2ts', '.mpg', '.mpeg', '.rmvb', '.3gp', '.vob',
+)
 
 
 class Worker(QThread):
     """协调视频引擎与图像引擎的异步线程"""
     progress = Signal(int, str)
-    finished = Signal(str)
-    cancelled = Signal(int, int)
+    finished = Signal(int, list)
+    cancelled = Signal(int, int, list)
     error = Signal(str)
+
+    MAX_CONCURRENT_WORKERS = 4
 
     def __init__(self, video_paths, settings):
         super().__init__()
@@ -46,9 +54,87 @@ class Worker(QThread):
         self.settings = settings
         self.v_engine = VideoEngine()
         self.i_engine = ImageEngine()
+        self.cancel_event = threading.Event()
+        self.proc_tracker = ProcessTracker()
+
+    def cancel(self):
+        self.cancel_event.set()
+        self.requestInterruption()
+        self.proc_tracker.terminate_all()
+
+    def is_cancelled(self):
+        return self.cancel_event.is_set() or self.isInterruptionRequested()
+
+    def _emit_extract_progress(self, idx, total_videos, done_frames, num_thumbs, msg_extract):
+        p = int(
+            (idx / total_videos) * 100
+            + (done_frames / (num_thumbs + 1) / total_videos) * 100
+        )
+        self.progress.emit(
+            p,
+            f"[{idx + 1}/{total_videos}] {msg_extract.format(done_frames, num_thumbs)}",
+        )
+
+    def _extract_frames_for_video(self, video_path, timestamps, temp_dir, idx, total_videos, msg_extract):
+        num_thumbs = len(timestamps)
+        concurrent = self.settings.get('concurrent', True)
+        thumb_files = [None] * num_thumbs
+
+        if concurrent and num_thumbs > 1:
+            max_workers = min(self.MAX_CONCURRENT_WORKERS, num_thumbs)
+            executor = ThreadPoolExecutor(max_workers=max_workers)
+            try:
+                future_map = {}
+                for i, ts in enumerate(timestamps):
+                    t_path = os.path.join(temp_dir, f"t_{i}.png")
+                    fut = executor.submit(
+                        self.v_engine.extract_frame,
+                        video_path,
+                        ts,
+                        t_path,
+                        self.cancel_event,
+                        self.proc_tracker,
+                    )
+                    future_map[fut] = (i, ts, t_path)
+
+                done_frames = 0
+                for fut in as_completed(future_map):
+                    if self.is_cancelled():
+                        for pending in future_map:
+                            pending.cancel()
+                        return None
+
+                    i, ts, t_path = future_map[fut]
+                    ok = fut.result()
+                    if ok:
+                        thumb_files[i] = (t_path, ts)
+                    else:
+                        thumb_files[i] = (None, ts)
+
+                    done_frames += 1
+                    self._emit_extract_progress(idx, total_videos, done_frames, num_thumbs, msg_extract)
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+        else:
+            for i, ts in enumerate(timestamps):
+                if self.is_cancelled():
+                    return None
+
+                t_path = os.path.join(temp_dir, f"t_{i}.png")
+                ok = self.v_engine.extract_frame(
+                    video_path, ts, t_path, self.cancel_event, self.proc_tracker
+                )
+                if self.is_cancelled():
+                    return None
+
+                thumb_files[i] = (t_path if ok else None, ts)
+                self._emit_extract_progress(idx, total_videos, i + 1, num_thumbs, msg_extract)
+
+        return thumb_files
 
     def run(self):
         completed = 0
+        failures = []
         total_videos = len(self.video_paths)
         lang = self.settings.get('lang', 'zh')
         msg_extract = TRANSLATIONS[lang]['status_extracting']
@@ -56,73 +142,63 @@ class Worker(QThread):
 
         try:
             for idx, video_path in enumerate(self.video_paths):
-                if self.isInterruptionRequested():
-                    self.cancelled.emit(completed, total_videos)
+                if self.is_cancelled():
+                    self.cancelled.emit(completed, total_videos, failures)
                     return
 
-                # 1. 获取视频信息
-                info = self.v_engine.get_video_info(video_path)
-
-                # 2. 计算截图点
-                rows = self.settings.get('rows', 4)
-                cols = self.settings.get('cols', 4)
-                num_thumbs = rows * cols
-                start, end = info['duration'] * 0.05, info['duration'] * 0.95
-                timestamps = (
-                    [start + i * (end - start) / (num_thumbs - 1) for i in range(num_thumbs)]
-                    if num_thumbs > 1
-                    else [info['duration'] / 2]
-                )
-
-                # 3. 提取无损 PNG 截图
-                temp_dir = os.path.join(os.path.dirname(video_path), ".veetgem_tmp")
-                os.makedirs(temp_dir, exist_ok=True)
-                thumb_files = []
-
                 try:
-                    for i, ts in enumerate(timestamps):
-                        if self.isInterruptionRequested():
-                            self.cancelled.emit(completed, total_videos)
+                    # 1. 获取视频信息
+                    info = self.v_engine.get_video_info(video_path)
+
+                    # 2. 计算截图点
+                    rows = self.settings.get('rows', 4)
+                    cols = self.settings.get('cols', 4)
+                    num_thumbs = rows * cols
+                    start, end = info['duration'] * 0.05, info['duration'] * 0.95
+                    timestamps = (
+                        [start + i * (end - start) / (num_thumbs - 1) for i in range(num_thumbs)]
+                        if num_thumbs > 1
+                        else [info['duration'] / 2]
+                    )
+
+                    # 3. 使用系统临时目录提取无损 PNG 截图（退出自动清理）
+                    with tempfile.TemporaryDirectory(prefix="veetgem_") as temp_dir:
+                        thumb_files = self._extract_frames_for_video(
+                            video_path, timestamps, temp_dir, idx, total_videos, msg_extract
+                        )
+                        if thumb_files is None or self.is_cancelled():
+                            self.cancelled.emit(completed, total_videos, failures)
                             return
 
-                        t_path = os.path.join(temp_dir, f"t_{i}.png")
-                        self.v_engine.extract_frame(video_path, ts, t_path)
-                        thumb_files.append((t_path, ts))
-
-                        p = int(
+                        # 4. 拼接预览图
+                        p_compose = int(
                             (idx / total_videos) * 100
-                            + ((i + 1) / (num_thumbs + 1) / total_videos) * 100
+                            + (num_thumbs / (num_thumbs + 1) / total_videos) * 100
                         )
-                        self.progress.emit(
-                            p,
-                            f"[{idx + 1}/{total_videos}] {msg_extract.format(i + 1, num_thumbs)}",
-                        )
+                        self.progress.emit(p_compose, f"[{idx + 1}/{total_videos}] {msg_compose}")
 
-                    if self.isInterruptionRequested():
-                        self.cancelled.emit(completed, total_videos)
-                        return
+                        actual_settings = self.settings.copy()
+                        if not actual_settings.get('output_dir'):
+                            actual_settings['output_dir'] = os.path.dirname(video_path)
 
-                    # 4. 拼接预览图
-                    p_compose = int(
-                        (idx / total_videos) * 100
-                        + (num_thumbs / (num_thumbs + 1) / total_videos) * 100
-                    )
-                    self.progress.emit(p_compose, f"[{idx + 1}/{total_videos}] {msg_compose}")
+                        self.i_engine.create_grid_preview(info, thumb_files, actual_settings)
 
-                    actual_settings = self.settings.copy()
-                    if not actual_settings.get('output_dir'):
-                        actual_settings['output_dir'] = os.path.dirname(video_path)
-
-                    self.i_engine.create_grid_preview(info, thumb_files, actual_settings)
                     completed += 1
                     self.progress.emit(
                         int(((idx + 1) / total_videos) * 100),
                         f"[{idx + 1}/{total_videos}] {msg_compose}",
                     )
-                finally:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception as exc:
+                    if self.is_cancelled():
+                        self.cancelled.emit(completed, total_videos, failures)
+                        return
+                    failures.append((os.path.basename(video_path), str(exc)))
+                    self.progress.emit(
+                        int(((idx + 1) / total_videos) * 100),
+                        f"[{idx + 1}/{total_videos}] {os.path.basename(video_path)}",
+                    )
 
-            self.finished.emit(str(total_videos))
+            self.finished.emit(completed, failures)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -223,6 +299,11 @@ class VeetgemApp(QMainWindow):
         self.combo_format = None
         self.label_quality = None
         self.spin_quality = None
+        self.check_concurrent = None
+        self.label_margin = None
+        self.spin_margin = None
+        self.label_size_unit = None
+        self.combo_size_unit = None
         self.check_header = None
         self.check_timestamp = None
         self.label_cols = None
@@ -231,15 +312,13 @@ class VeetgemApp(QMainWindow):
         self.spin_rows = None
         self.label_width = None
         self.spin_width = None
-        self.label_margin = None
-        self.spin_margin = None
 
         self.status_label = None
         self.progress_bar = None
         self.btn_generate = None
 
-        self.setMinimumSize(600, 560)
-        self.resize(620, 600)
+        self.setMinimumSize(660, 560)
+        self.resize(680, 600)
         self.init_ui()
         self.load_settings()
         self.retranslate_ui()
@@ -303,7 +382,7 @@ class VeetgemApp(QMainWindow):
         file_section.addWidget(self.file_list_group, 1)
         main_layout.addLayout(file_section, 1)
 
-        # 2. 输出设置区域（无分割线，严格按 4 行网格排布）
+        # 2. 输出设置区域（无分割线，严格按 4 行排布）
         settings_section = QVBoxLayout()
         settings_section.setContentsMargins(0, 0, 0, 0)
         settings_section.setSpacing(4)
@@ -319,7 +398,7 @@ class VeetgemApp(QMainWindow):
         grid.setVerticalSpacing(10)
 
         label_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        control_width = 104
+        first_col_width = 96
 
         # 第 1 行：保存到: [ ... ] [...]
         self.label_save_to = QLabel("")
@@ -329,96 +408,120 @@ class VeetgemApp(QMainWindow):
         self.btn_browse.setFixedWidth(36)
         self.btn_browse.clicked.connect(self.browse_out)
 
-        save_row = QHBoxLayout()
-        save_row.setContentsMargins(0, 0, 0, 0)
-        save_row.setSpacing(6)
-        save_row.addWidget(self.line_output, 1)
-        save_row.addWidget(self.btn_browse)
+        row_save = QHBoxLayout()
+        row_save.setContentsMargins(0, 0, 0, 0)
+        row_save.setSpacing(6)
+        row_save.addWidget(self.line_output, 1)
+        row_save.addWidget(self.btn_browse)
 
         grid.addWidget(self.label_save_to, 0, 0)
-        grid.addLayout(save_row, 0, 1, 1, 4)
+        grid.addLayout(row_save, 0, 1)
 
-        # 第 2 行：保存格式: [ JPEG ▼ ]  质量: [ 90 ↕]%  [x] 显示文件信息  [x] 显示时间
+        # 第 2 行：保存格式: [ JPEG ▼ ]  质量: [ 90% ↕]  [x] 并发抽帧
         self.label_format = QLabel("")
         self.label_format.setAlignment(label_align)
         self.combo_format = QComboBox()
         self.combo_format.addItem("JPEG", "JPEG")
         self.combo_format.addItem("PNG", "PNG")
-        self.combo_format.setFixedWidth(control_width)
+        self.combo_format.setFixedWidth(first_col_width)
         self.combo_format.currentIndexChanged.connect(self._update_quality_enabled)
 
         self.label_quality = QLabel("")
-        self.label_quality.setContentsMargins(6, 0, 0, 0)
         self.spin_quality = QSpinBox()
         self.spin_quality.setRange(1, 100)
         self.spin_quality.setValue(90)
         self.spin_quality.setSuffix("%")
         self.spin_quality.setFixedWidth(74)
 
+        self.check_concurrent = QCheckBox("")
+        self.check_concurrent.setChecked(True)
+
+        row_format = QHBoxLayout()
+        row_format.setContentsMargins(0, 0, 0, 0)
+        row_format.setSpacing(6)
+        row_format.addWidget(self.combo_format)
+        row_format.addSpacing(10)
+        row_format.addWidget(self.label_quality)
+        row_format.addWidget(self.spin_quality)
+        row_format.addSpacing(14)
+        row_format.addWidget(self.check_concurrent)
+        row_format.addStretch()
+
+        grid.addWidget(self.label_format, 1, 0)
+        grid.addLayout(row_format, 1, 1)
+
+        # 第 3 行：帧间距: [ 10 ↕]  文件大小计算方式: [ 二进制 ▼ ]  [x] 显示文件信息  [x] 显示时间
+        self.label_margin = QLabel("")
+        self.label_margin.setAlignment(label_align)
+        self.spin_margin = QSpinBox()
+        self.spin_margin.setRange(0, 100)
+        self.spin_margin.setValue(10)
+        self.spin_margin.setFixedWidth(first_col_width)
+
+        self.label_size_unit = QLabel("")
+        self.combo_size_unit = QComboBox()
+        self.combo_size_unit.addItem("", "binary")
+        self.combo_size_unit.addItem("", "decimal")
+        self.combo_size_unit.setFixedWidth(92)
+
         self.check_header = QCheckBox("")
         self.check_header.setChecked(True)
         self.check_timestamp = QCheckBox("")
         self.check_timestamp.setChecked(True)
 
-        format_options_row = QHBoxLayout()
-        format_options_row.setContentsMargins(0, 0, 0, 0)
-        format_options_row.setSpacing(6)
-        format_options_row.addWidget(self.label_quality)
-        format_options_row.addWidget(self.spin_quality)
-        format_options_row.addSpacing(10)
-        format_options_row.addWidget(self.check_header)
-        format_options_row.addSpacing(8)
-        format_options_row.addWidget(self.check_timestamp)
-        format_options_row.addStretch()
+        row_display = QHBoxLayout()
+        row_display.setContentsMargins(0, 0, 0, 0)
+        row_display.setSpacing(6)
+        row_display.addWidget(self.spin_margin)
+        row_display.addSpacing(10)
+        row_display.addWidget(self.label_size_unit)
+        row_display.addWidget(self.combo_size_unit)
+        row_display.addSpacing(12)
+        row_display.addWidget(self.check_header)
+        row_display.addSpacing(8)
+        row_display.addWidget(self.check_timestamp)
+        row_display.addStretch()
 
-        grid.addWidget(self.label_format, 1, 0)
-        grid.addWidget(self.combo_format, 1, 1)
-        grid.addLayout(format_options_row, 1, 2, 1, 3)
+        grid.addWidget(self.label_margin, 2, 0)
+        grid.addLayout(row_display, 2, 1)
 
-        # 第 3 行：横向数量: [ 4 ↕]  纵向数量: [ 4 ↕]
+        # 第 4 行：横向数量: [ 4 ↕]  纵向数量: [ 4 ↕]  横向尺寸: [ 1920 ↕]
         self.label_cols = QLabel("")
         self.label_cols.setAlignment(label_align)
         self.spin_cols = QSpinBox()
         self.spin_cols.setRange(1, 20)
         self.spin_cols.setValue(4)
-        self.spin_cols.setFixedWidth(control_width)
+        self.spin_cols.setFixedWidth(first_col_width)
 
         self.label_rows = QLabel("")
-        self.label_rows.setAlignment(label_align)
-        self.label_rows.setContentsMargins(14, 0, 0, 0)
         self.spin_rows = QSpinBox()
         self.spin_rows.setRange(1, 20)
         self.spin_rows.setValue(4)
-        self.spin_rows.setFixedWidth(control_width)
+        self.spin_rows.setFixedWidth(84)
 
-        grid.addWidget(self.label_cols, 2, 0)
-        grid.addWidget(self.spin_cols, 2, 1)
-        grid.addWidget(self.label_rows, 2, 2)
-        grid.addWidget(self.spin_rows, 2, 3)
-
-        # 第 4 行：横向尺寸: [ 1920 ↕]  边距: [ 10 ↕]
         self.label_width = QLabel("")
-        self.label_width.setAlignment(label_align)
         self.spin_width = QSpinBox()
         self.spin_width.setRange(720, 7680)
         self.spin_width.setSingleStep(120)
         self.spin_width.setValue(1920)
-        self.spin_width.setFixedWidth(control_width)
+        self.spin_width.setFixedWidth(100)
 
-        self.label_margin = QLabel("")
-        self.label_margin.setAlignment(label_align)
-        self.label_margin.setContentsMargins(14, 0, 0, 0)
-        self.spin_margin = QSpinBox()
-        self.spin_margin.setRange(0, 100)
-        self.spin_margin.setValue(10)
-        self.spin_margin.setFixedWidth(control_width)
+        row_grid = QHBoxLayout()
+        row_grid.setContentsMargins(0, 0, 0, 0)
+        row_grid.setSpacing(6)
+        row_grid.addWidget(self.spin_cols)
+        row_grid.addSpacing(10)
+        row_grid.addWidget(self.label_rows)
+        row_grid.addWidget(self.spin_rows)
+        row_grid.addSpacing(14)
+        row_grid.addWidget(self.label_width)
+        row_grid.addWidget(self.spin_width)
+        row_grid.addStretch()
 
-        grid.addWidget(self.label_width, 3, 0)
-        grid.addWidget(self.spin_width, 3, 1)
-        grid.addWidget(self.label_margin, 3, 2)
-        grid.addWidget(self.spin_margin, 3, 3)
+        grid.addWidget(self.label_cols, 3, 0)
+        grid.addLayout(row_grid, 3, 1)
 
-        grid.setColumnStretch(4, 1)
+        grid.setColumnStretch(1, 1)
 
         settings_section.addWidget(self.settings_group)
         main_layout.addLayout(settings_section)
@@ -454,6 +557,11 @@ class VeetgemApp(QMainWindow):
         idx = self.combo_format.findData(fmt)
         self.combo_format.setCurrentIndex(idx if idx >= 0 else 0)
         self.spin_quality.setValue(self.qsettings.value("jpeg_quality", 90, type=int))
+        self.check_concurrent.setChecked(self.qsettings.value("concurrent_extract", True, type=bool))
+
+        size_unit = self.qsettings.value("size_unit", "binary", type=str).lower()
+        unit_idx = self.combo_size_unit.findData(size_unit)
+        self.combo_size_unit.setCurrentIndex(unit_idx if unit_idx >= 0 else 0)
 
         self.spin_cols.setValue(self.qsettings.value("cols", 4, type=int))
         self.spin_rows.setValue(self.qsettings.value("rows", 4, type=int))
@@ -468,6 +576,8 @@ class VeetgemApp(QMainWindow):
         self.qsettings.setValue("output_dir", self.line_output.text().strip())
         self.qsettings.setValue("output_format", self.combo_format.currentData())
         self.qsettings.setValue("jpeg_quality", self.spin_quality.value())
+        self.qsettings.setValue("concurrent_extract", self.check_concurrent.isChecked())
+        self.qsettings.setValue("size_unit", self.combo_size_unit.currentData())
         self.qsettings.setValue("cols", self.spin_cols.value())
         self.qsettings.setValue("rows", self.spin_rows.value())
         self.qsettings.setValue("width", self.spin_width.value())
@@ -496,12 +606,18 @@ class VeetgemApp(QMainWindow):
         self.btn_browse.setText(t['browse'])
         self.label_format.setText(t['save_format'])
         self.label_quality.setText(t['quality'])
+        self.check_concurrent.setText(t['concurrent_extract'])
+        self.check_concurrent.setToolTip(t['concurrent_tooltip'])
+        self.label_margin.setText(t['margin'])
+        self.label_size_unit.setText(t['size_unit'])
+        self.combo_size_unit.setItemText(0, t['size_unit_binary'])
+        self.combo_size_unit.setItemText(1, t['size_unit_decimal'])
+        self.combo_size_unit.setToolTip(t['size_unit_tooltip'])
         self.check_header.setText(t['show_header'])
         self.check_timestamp.setText(t['show_timestamp'])
         self.label_cols.setText(t['cols'])
         self.label_rows.setText(t['rows'])
         self.label_width.setText(t['width'])
-        self.label_margin.setText(t['margin'])
 
         self.btn_lang.setText(t['lang_btn'])
         self._update_action_button_state()
@@ -580,6 +696,8 @@ class VeetgemApp(QMainWindow):
                 'output_dir': self.line_output.text().strip(),
                 'output_format': self.combo_format.currentData(),
                 'quality': self.spin_quality.value(),
+                'concurrent': self.check_concurrent.isChecked(),
+                'size_unit': self.combo_size_unit.currentData(),
                 'font_family': self.font_family,
                 'lang': self.lang,
             },
@@ -595,7 +713,7 @@ class VeetgemApp(QMainWindow):
             self.is_stopping = True
             self._update_action_button_state()
             self.status_label.setText(TRANSLATIONS[self.lang]['stopping'])
-            self.worker.requestInterruption()
+            self.worker.cancel()
 
     def set_running_state(self, running):
         self.is_running = running
@@ -609,27 +727,52 @@ class VeetgemApp(QMainWindow):
         self.settings_group.setEnabled(controls_enabled)
         self._update_action_button_state()
 
+    @staticmethod
+    def _format_failures(failures):
+        return "\n".join(f"• {name}: {msg}" for name, msg in failures)
+
     @Slot(int, str)
     def update_p(self, v, m):
         self.progress_bar.setValue(v)
         self.status_label.setText(m)
 
-    @Slot(str)
-    def done(self, c):
+    @Slot(int, list)
+    def done(self, completed, failures):
         t = TRANSLATIONS[self.lang]
         self.set_running_state(False)
         self.progress_bar.setValue(100)
-        self.status_label.setText(t['status_done'])
-        QMessageBox.information(self, t['status_done'], t['msg_success'].format(c))
+        if not failures:
+            self.status_label.setText(t['status_done'])
+            QMessageBox.information(self, t['status_done'], t['msg_success'].format(completed))
+        elif completed == 0:
+            self.status_label.setText(t['status_error'])
+            QMessageBox.critical(
+                self,
+                t['msg_error_title'],
+                t['msg_all_failed'].format(len(failures), self._format_failures(failures)),
+            )
+        else:
+            self.status_label.setText(t['status_partial'])
+            QMessageBox.warning(
+                self,
+                t['status_partial'],
+                t['msg_partial_summary'].format(
+                    completed, len(failures), self._format_failures(failures)
+                ),
+            )
 
-    @Slot(int, int)
-    def on_cancelled(self, completed, total):
+    @Slot(int, int, list)
+    def on_cancelled(self, completed, total, failures):
         t = TRANSLATIONS[self.lang]
         self.set_running_state(False)
         self.status_label.setText(t['status_cancelled'])
-        QMessageBox.information(
-            self, t['status_cancelled'], t['msg_cancelled'].format(completed, total)
-        )
+        if failures:
+            msg = t['msg_cancelled_with_fail'].format(
+                completed, total, len(failures), self._format_failures(failures)
+            )
+        else:
+            msg = t['msg_cancelled'].format(completed, total)
+        QMessageBox.information(self, t['status_cancelled'], msg)
 
     @Slot(str)
     def err(self, e):
@@ -641,7 +784,7 @@ class VeetgemApp(QMainWindow):
     def closeEvent(self, event):
         self.save_settings()
         if self.worker and self.worker.isRunning():
-            self.worker.requestInterruption()
+            self.worker.cancel()
             self.worker.wait(3000)
         super().closeEvent(event)
 

@@ -1,16 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
+import shutil
 
+ffmpeg_path = shutil.which('ffmpeg') or '/opt/homebrew/bin/ffmpeg'
+ffprobe_path = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[('/opt/homebrew/bin/ffmpeg', '.'), ('/opt/homebrew/bin/ffprobe', '.')],
+    binaries=[(ffmpeg_path, '.'), (ffprobe_path, '.')],
     datas=[],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['PIL'],
     noarchive=False,
     optimize=0,
 )
@@ -46,7 +49,10 @@ app = BUNDLE(
     coll,
     name='Veetgem.app',
     icon=None,
-    CFBundleShortVersionString: '2.1.0',
-    bundle_identifier=None,
-    NSHighResolutionCapable: True
+    bundle_identifier='com.veetgem.app',
+    info_plist={
+        'CFBundleShortVersionString': '3.0',
+        'CFBundleVersion': '3.0',
+        'NSHighResolutionCapable': True,
+    },
 )

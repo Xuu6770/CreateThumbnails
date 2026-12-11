@@ -90,19 +90,25 @@ class ImageEngine:
         return f"{m}:{s:02d}"
 
     @staticmethod
-    def format_file_size(size_mb):
-        """文件大小格式化：GB 保留 2 位小数，MB 保留 1 位小数，KB 不保留小数。"""
-        if size_mb >= 1024:
-            return f"{size_mb / 1024:.2f} GB"
-        if size_mb >= 1:
-            return f"{size_mb:.1f} MB"
-        size_kb = max(1, round(size_mb * 1024)) if size_mb > 0 else 0
+    def format_file_size(size_bytes, size_unit='binary'):
+        """文件大小格式化：支持二进制(1024)与十进制(1000)；GB 保留 2 位小数，MB 保留 1 位小数，KB 不保留小数。"""
+        base = 1000.0 if size_unit == 'decimal' else 1024.0
+        size_bytes = max(float(size_bytes), 0.0)
+        if size_bytes >= base ** 3:
+            return f"{size_bytes / (base ** 3):.2f} GB"
+        if size_bytes >= base ** 2:
+            return f"{size_bytes / (base ** 2):.1f} MB"
+        size_kb = max(1, round(size_bytes / base)) if size_bytes > 0 else 0
         return f"{size_kb} KB"
 
-    def _build_header_chips(self, video_info, scale, font):
+    def _build_header_chips(self, video_info, scale, font, size_unit='binary'):
         """构建头部胶囊标签：只显示参数值，不显示字段名。"""
+        size_bytes = video_info.get('size_bytes')
+        if size_bytes is None:
+            size_bytes = video_info.get('size_mb', 0) * 1024 * 1024
+
         items = [
-            self.format_file_size(video_info['size_mb']),
+            self.format_file_size(size_bytes, size_unit=size_unit),
             f"{video_info['width']} × {video_info['height']}",
             self.format_time(video_info['duration']),
             video_info['codec'].upper(),
@@ -164,10 +170,10 @@ class ImageEngine:
 
         return layout, total_height
 
-    def _prepare_header(self, video_info, scale, margin, target_width, font_family):
+    def _prepare_header(self, video_info, scale, margin, target_width, font_family, size_unit='binary'):
         """预计算头部胶囊布局与高度，供画布尺寸与绘制共用。"""
         font = self.build_font(font_family, int(24 * scale), QFont.Weight.Medium)
-        chips = self._build_header_chips(video_info, scale, font)
+        chips = self._build_header_chips(video_info, scale, font, size_unit=size_unit)
         side_pad = max(margin * 2, int(20 * scale))
         gap = max(int(14 * scale), 6)
         v_pad = max(int(20 * scale), 8)
@@ -220,6 +226,7 @@ class ImageEngine:
         show_timestamp = settings.get('show_timestamp', True)
         output_format = settings.get('output_format', 'JPEG').upper()
         jpeg_quality = max(1, min(100, int(settings.get('quality', 90))))
+        size_unit = settings.get('size_unit', 'binary')
         font_family = settings.get('font_family') or self.detect_font_family()
 
         scale = target_width / 1920.0
@@ -234,7 +241,9 @@ class ImageEngine:
 
         header = None
         if show_header:
-            header = self._prepare_header(video_info, scale, margin, target_width, font_family)
+            header = self._prepare_header(
+                video_info, scale, margin, target_width, font_family, size_unit=size_unit
+            )
             header_height = header['height']
         else:
             header_height = 0
@@ -249,6 +258,7 @@ class ImageEngine:
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
+        drawn_frames = 0
         try:
             if header is not None:
                 self._draw_header(painter, header, target_width, scale)
@@ -257,22 +267,25 @@ class ImageEngine:
             fm_ts = QFontMetrics(font_ts)
 
             for i, (path, ts) in enumerate(thumb_files):
-                if not os.path.exists(path):
+                if not path or not os.path.exists(path):
+                    continue
+
+                img = QImage(path)
+                if img.isNull():
                     continue
 
                 row, col = i // cols, i % cols
                 x = grid_offset_x + col * (thumb_width + margin) + margin
                 y = row * (thumb_height + margin) + margin + header_height
 
-                img = QImage(path)
-                if not img.isNull():
-                    scaled = img.scaled(
-                        thumb_width,
-                        thumb_height,
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    painter.drawImage(x, y, scaled)
+                scaled = img.scaled(
+                    thumb_width,
+                    thumb_height,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                painter.drawImage(x, y, scaled)
+                drawn_frames += 1
 
                 if show_timestamp:
                     ts_text = self.format_time(ts)
@@ -295,15 +308,17 @@ class ImageEngine:
                     painter.setFont(font_ts)
                     painter.setPen(QColor(255, 255, 255))
                     painter.drawText(box_rect, Qt.AlignmentFlag.AlignCenter, ts_text)
-
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
         finally:
             painter.end()
 
-        output_dir = settings.get('output_dir') or os.path.dirname(thumb_files[0][0])
+        if drawn_frames == 0:
+            raise RuntimeError(f"Failed to extract any frames from {video_info['filename']}")
+
+        output_dir = settings.get('output_dir')
+        if not output_dir and video_info.get('path'):
+            output_dir = os.path.dirname(video_info['path'])
+        if not output_dir:
+            raise RuntimeError("Output directory could not be determined.")
         os.makedirs(output_dir, exist_ok=True)
 
         base = os.path.splitext(video_info['filename'])[0]
