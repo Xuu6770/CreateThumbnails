@@ -1,98 +1,88 @@
-<h1 align = "center">Veetgem</h1>
+<h1 align="center">Create Thumbnails</h1>
 
-<p align = "center">
-    A video thumbnail grid generator that extracts frames from local videos and merges them into a single image for quick preview.
+<p align="center">
+    A video thumbnail grid generator powered by PySide6 and FFmpeg, making it easy to quickly preview video content and file attributes.
 </p>
 
-<p align = "center">
-    <a href = "README_en.md" target = "_blank">EN</a> | <a href = "README.md" target = "_blank">CN</a>
+<p align="center">
+    <a href="README_en.md">EN</a> | <a href="README.md">CN</a>
 </p>
 
 ---
 
 ## 🚀 Features
 
-- **Format Support**: Supports major video formats including mp4, mkv, flv, etc.
-- **Smart Sampling**: Automatically distributes screenshots between 5% and 95% of the video duration to avoid common black frames, titles, and credits at the beginning or end.
-- **Information Overlay**:
-    - The top of the output grid displays file size, resolution, duration, codec, FPS, and bitrate. Font size and spacing automatically scale based on the target resolution to ensure legibility at any size.
-    - Each screenshot features a timestamp with a semi-transparent black background bar in the bottom-right corner, marking its position in the video.
-- **Customizable Options**:
-    - Number of rows and columns (determining the total number of screenshots).
-    - Output image width (height is automatically adjusted proportionally).
-    - ...
-- **Modern Design**:
-    - Full Drag & Drop support for both files and folders.
-    - Automatic system language detection (Chinese/English) with an intuitive interface and one-click manual toggle.
-    - Asynchronous processing logic ensures the UI remains responsive while processing videos, providing real-time progress feedback.
+- **Broad Video Format Support**: Supports mainstream and container formats such as `.mp4`, `.mkv`, `.ts`, `.m2ts`, etc.
+- **Smart & Efficient Sampling**:
+  - Evenly samples frames between 5% and 95% of the video to avoid common opening/closing black screens, titles, and credits.
+  - Uses parallel frame extraction with up to 4 concurrent threads to reduce generation time.
+- **Quick Video Info Overview**: Records the video's file size, resolution, duration, codecs, frame rate, and bitrate at the top of the output preview grid.
+- **Flexible Output Settings**:
+  - Supports outputting thumbnails in quality-adjustable JPEG or PNG format.
+  - Saves to the source video's folder with the same filename by default, or to a specified output directory.
+  - Supports customizing the number of frames, output thumbnail width, frame spacing, and file size calculation method.
+  - Settings are persisted automatically, so there is no need to reconfigure on next launch.
+- **Reliable Batch Processing & Modern UX**: Compact single-column vertical interface supporting drag-and-drop import of files and folders, with automatic Chinese/English detection and one-click switching.
 
 ---
 
 ## 📝 Usage
 
-1. **Add Videos**: Drag video files or folders directly into the left-side list.
-2. **Settings**: Adjust custom options as needed.
-3. **Generate**: Click the `Generate` button. By default, the preview image will be saved in the same folder as the source video.
+1. **Add Videos**: Drag video files or folders containing videos directly into **File List**, or click the **Add Videos** button to select files.
+2. **Output Settings**: Adjust the save path, format, and other settings as needed; with default settings, you can click the **Generate** button directly.
+3. **Generate**: Click the **Generate** button and wait for the progress bar to finish. If **Save to** is left blank, generated thumbnails will be saved directly to each video's source folder with the same filename.
 
 ---
 
 ## 🌅 Showcases
 
-|               Output Preview Grid               |
-|:-----------------------------------------------:|
-| ![GINTAMA_136_preview](GINTAMA_136_preview.jpg) |
-|             From "GINTAMA" Ep. 136              | 
+|                Generated Preview Grid                |
+|:----------------------------------------------------:|
+| ![GINTAMA Ep. 147](GINTAMA_147_preview.jpg)          |
+|                 From "GINTAMA" Ep. 147               |
 
-|      Application Screenshot       |
-|:---------------------------------:|
-|     ![App Screenshot](ui.png)     |
+|       Application Screenshot       |
+|:----------------------------------:|
+| ![Application Screenshot](ui_en.png) |
 
 ---
 
 ## 🛠 Development Environment
 
-Install FFmpeg:
-
-```bash
-brew install ffmpeg
-```
-
-Install Python dependencies:
+- Requires FFmpeg.
+- Install Python dependencies (PySide6 only):
 
 ```bash
 pip3 install -r requirements.txt
+```
+
+- To package the application, install PyInstaller and run the build command:
+
+```bash
+.venv/bin/python build_app.py
+```
+
+- Run the application:
+
+```bash
+python3 main.py
 ```
 
 ---
 
 ## 📂 Project Structure
 
-- `main.py`: Entry point, responsible for UI layout and task scheduling.
-- `i18n.py`: Internationalization dictionary and system language auto-detection logic.
-- `video_engine.py`: Video engine, responsible for FFmpeg calls.
-- `image_engine.py`: Image engine, responsible for Pillow stitching algorithms.
-- `build_app.py`: Automated packaging script for generating standalone macOS applications.
-
----
-
-## 📦 Packaging to .app
-
-Build a standalone macOS `.app` that includes FFmpeg and starts instantly:
-
-1. Ensure `pyinstaller` is installed:
-   ```bash
-   pip3 install pyinstaller
-   ```
-2. Run the build script:
-   ```bash
-   python3 build_app.py
-   ```
-3. Find the packaged software under the `dist/` directory.
+- `main.py`: Entry point responsible for main window UI layout, configuration persistence, and multi-threaded task scheduling.
+- `i18n.py`: Chinese/English translation dictionary and automatic system language detection logic.
+- `video_engine.py`: Video engine responsible for metadata parsing, lossless frame extraction, and subprocess termination control.
+- `image_engine.py`: Image engine implementing pill header drawing, grid compositing, and image export.
+- `assets/`: Application icon resources.
+- `CreateThumbnails.spec` & `build_app.py`: PyInstaller packaging specification and automated build script.
 
 ---
 
 ## ⚠️ Notes
 
-- **The code is entirely AI-generated and may not be error-free!**
-- The entire process from development to packaging was performed on an Apple Silicon-based Mac. It has not been tested on other operating systems. **If developing on other OS, please check code compatibility.**
-- The development version relies on the system's FFmpeg PATH. The version packaged via `build_app.py` includes its own binary files, requiring no extra configuration.
+- **The code is AI-generated and may still have uncovered edge cases.**
+- Development and packaging were primarily completed and verified on an Apple Silicon Mac; out-of-the-box compatibility on other operating systems is not guaranteed.
+- Development mode depends directly on `ffmpeg` and `ffprobe` in the system PATH; the `.app` packaged via `build_app.py` bundles the binaries and requires no extra configuration.

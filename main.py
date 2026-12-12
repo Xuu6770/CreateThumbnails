@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSettings
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 
 from i18n import TRANSLATIONS, detect_system_lang
 from video_engine import ProcessTracker, VideoEngine
@@ -37,6 +37,15 @@ VALID_VIDEO_EXTS = (
     '.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.webm', '.m4v',
     '.ts', '.m2ts', '.mpg', '.mpeg', '.rmvb', '.3gp', '.vob',
 )
+
+
+def get_resource_path(relative_path):
+    """获取静态资源路径：兼容开发环境与 PyInstaller 打包环境"""
+    if getattr(sys, 'frozen', False):
+        base_path = sys._MEIPASS
+    else:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, relative_path)
 
 
 class Worker(QThread):
@@ -162,7 +171,7 @@ class Worker(QThread):
                     )
 
                     # 3. 使用系统临时目录提取无损 PNG 截图（退出自动清理）
-                    with tempfile.TemporaryDirectory(prefix="veetgem_") as temp_dir:
+                    with tempfile.TemporaryDirectory(prefix="create_thumbnails_") as temp_dir:
                         thumb_files = self._extract_frames_for_video(
                             video_path, timestamps, temp_dir, idx, total_videos, msg_extract
                         )
@@ -252,7 +261,7 @@ class DropListWidget(QListWidget):
         event.acceptProposedAction()
 
 
-class VeetgemApp(QMainWindow):
+class CreateThumbnailsApp(QMainWindow):
     BTN_PRIMARY_STYLE = (
         "QPushButton { background-color: #007AFF; color: white; font-weight: bold; "
         "font-size: 15px; border-radius: 6px; border: none; }"
@@ -272,10 +281,14 @@ class VeetgemApp(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.qsettings = QSettings("Veetgem", "Veetgem")
+        self.qsettings = QSettings("CreateThumbnails", "CreateThumbnails")
         saved_lang = self.qsettings.value("lang", "", type=str)
         self.lang = saved_lang if saved_lang in TRANSLATIONS else detect_system_lang()
         self.font_family = ImageEngine.detect_font_family()
+
+        icon_path = get_resource_path(os.path.join("assets", "icon.png"))
+        if os.path.isfile(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
 
         self.is_running = False
         self.is_stopping = False
@@ -594,6 +607,7 @@ class VeetgemApp(QMainWindow):
     def retranslate_ui(self):
         t = TRANSLATIONS[self.lang]
         self.setWindowTitle(t['window_title'])
+        QApplication.setApplicationDisplayName(t['window_title'])
         self.file_list_label.setText(t['file_list_group'])
         self.file_list.setToolTip(t['file_list_tooltip'])
         self.btn_add.setText(t['btn_add'])
@@ -792,6 +806,10 @@ class VeetgemApp(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    w = VeetgemApp()
+    app.setApplicationName("Create Thumbnails")
+    app_icon_path = get_resource_path(os.path.join("assets", "icon.png"))
+    if os.path.isfile(app_icon_path):
+        app.setWindowIcon(QIcon(app_icon_path))
+    w = CreateThumbnailsApp()
     w.show()
     sys.exit(app.exec())

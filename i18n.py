@@ -4,7 +4,7 @@ from PySide6.QtCore import QLocale
 # 语言翻译字典
 TRANSLATIONS = {
     'zh': {
-        'window_title': "Veetgem - 视频网格预览图生成器",
+        'window_title': "生成缩略图",
         'file_list_group': "文件列表",
         'file_list_tooltip': "拖拽视频文件或文件夹到此处",
         'btn_add': "添加视频",
@@ -50,7 +50,7 @@ TRANSLATIONS = {
         'lang_btn': "English",
     },
     'en': {
-        'window_title': "Veetgem - Video Thumbnail Grid Maker",
+        'window_title': "Create Thumbnails",
         'file_list_group': "File List",
         'file_list_tooltip': "Drag video files or folders here",
         'btn_add': "Add Videos",
